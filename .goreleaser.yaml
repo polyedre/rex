@@ -13,7 +13,7 @@ builds:
 archives:
   - formats: [tar.gz]
     name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
-    files: [README.md]
+    files: [README.md, LICENSE, CHANGELOG.md]
 
 checksum:
   name_template: checksums.txt

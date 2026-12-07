@@ -1,17 +1,26 @@
-# rex
+<p align="center">
+  <img src="docs/logo.svg" alt="rex" width="560">
+</p>
 
-rex lets agents run commands on remote servers without handing them credentials.
+<p align="center">
+  <b>Let agents run commands on remote servers without handing them credentials.</b>
+</p>
+
+<p align="center">
+  <a href="https://github.com/polyedre/rex/actions/workflows/ci.yml"><img src="https://github.com/polyedre/rex/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/polyedre/rex/releases/latest"><img src="https://img.shields.io/github/v/release/polyedre/rex" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/polyedre/rex" alt="MIT license"></a>
+  <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/polyedre/rex" alt="Go version"></a>
+</p>
+
 A human opens a session once (SSH with a password, 2FA, a hardware key, a bastion, `kubectl exec`, anything that ends in a shell)
 inside a tmux pane; agents then run `rex <target> <command>` and get the command's output and exit code back.
 The agent never sees a key, a password or a token: it only types into a shell a human already opened.
 One static Go binary, no daemon, no config file, nothing to install on the remote side.
 
-[![CI](https://github.com/polyedre/rex/actions/workflows/ci.yml/badge.svg)](https://github.com/polyedre/rex/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/polyedre/rex)](https://github.com/polyedre/rex/releases/latest)
-
 ## Install
 
-Prebuilt binaries for Linux and macOS (amd64, arm64) are on the [releases page](https://github.com/polyedre/rex/releases/latest):
+Prebuilt static binaries for Linux and macOS (amd64, arm64; macOS untested) are on the [releases page](https://github.com/polyedre/rex/releases/latest):
 
 ```sh
 os=$(uname -s | tr A-Z a-z); arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
@@ -49,6 +58,60 @@ cd ~/code/ansible && rex add ansible         # no command: a local $SHELL in the
 ```
 
 `rex attach` with no target opens all panes, so you can watch what agents do in real time.
+
+## What it looks like
+
+Captured from a real run of rex v0.1.0 on Linux; the target here is a local `bash` pane, and an ssh target behaves the same.
+`[exit N]` is the shell's `$?` after each call, not part of rex's output.
+
+```console
+$ rex add box bash
+started box; log in with: rex attach box
+
+$ rex ls
+box	bash
+
+$ rex box uname -sr
+Linux 7.3.5
+[exit 0]
+```
+
+Shell state persists between calls, because each command runs in the pane's own shell:
+
+```console
+$ rex box 'cd /etc && pwd'
+/etc
+$ rex box pwd
+/etc
+```
+
+stdout and stderr come back merged, and the exit code is the command's:
+
+```console
+$ rex box 'grep -c ^ passwd; ls nope'
+33
+ls: cannot access 'nope': No such file or directory
+[exit 2]
+```
+
+A timeout sends C-c to the pane, prints what had appeared so far, and leaves the pane usable:
+
+```console
+$ rex -t 2 box 'echo started; sleep 60'
+started
+
+
+rex: timed out after 2s, sent C-c
+[exit 124]
+
+$ rex box echo still usable
+still usable
+[exit 0]
+
+$ rex prod uptime
+rex: no target "prod" (see rex ls)
+[exit 255]
+```
 
 ## Usage
 
@@ -91,7 +154,8 @@ Target names match `[A-Za-z0-9_-]+`; `add`, `attach`, `ls`, `rm`, `help` and `ve
 
 - rex moves no credentials. Whoever can run `rex` as your user can run commands in every pane, with the remote
   session's rights: that is the point, so give an agent rex only for targets you would let it use.
-- The tmux socket is your user's (`/tmp/tmux-$UID/rex`, mode 0700), the same trust boundary as your own tmux.
+- The tmux socket is your user's (`rex` in tmux's socket directory: `$TMUX_TMPDIR`, else `/tmp`, under `tmux-$UID/`,
+  mode 0700), the same trust boundary as your own tmux.
 - Everything an agent runs is visible in the pane and its scrollback (`rex attach`), so a human can audit or interrupt it.
 - Commands run in your interactive shell on the remote host: shell history may record them (set `HISTFILE=/dev/null`
   in the pane if you do not want that).
@@ -103,7 +167,8 @@ Target names match `[A-Za-z0-9_-]+`; `add`, `attach`, `ls`, `rm`, `help` and `ve
   at most 50,000 lines of scrollback per call. Binary output is not supported.
 - Commands that read the tty directly (a `sudo` password prompt, `vim`, `less` without a pager override) hang until the timeout.
 - Panes do not survive a reboot or a dropped connection; `rex add` again and log in.
-- Linux and macOS only (rex uses `flock` and `exec`).
+- Linux and macOS only (rex uses `flock` and `exec`). The tests run in CI on Linux only; the macOS binaries are built
+  but not tested.
 
 ## Requirements
 
@@ -135,4 +200,10 @@ main.go              the whole tool
 main_test.go         end-to-end test against a real tmux
 .goreleaser.yaml     release build: targets, ldflags, archives, checksums
 .github/workflows/   ci.yml (test, lint, snapshot build), release.yml (on v* tags)
+docs/logo.svg        the animated logo
+CHANGELOG.md         release notes
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE).
