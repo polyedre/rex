@@ -17,6 +17,7 @@ A human opens a session once (SSH with a password, 2FA, a hardware key, a bastio
 inside a tmux pane; agents then run `rex <target> <command>` and get the command's output and exit code back.
 The agent never sees a key, a password or a token: it only types into a shell a human already opened.
 One static Go binary, no daemon, no config file, nothing to install on the remote side.
+Optionally, a [hub](#remote-sessions-through-a-hub) lets agents reach panes on other machines: `rex alice/prod uptime`.
 
 ## Install
 
@@ -113,20 +114,140 @@ rex: no target "prod" (see rex ls)
 [exit 255]
 ```
 
+## Remote sessions through a hub
+
+Panes live on the machine where a human logged in. A hub lets agents elsewhere use them:
+machines holding panes (**nodes**) dial out to the hub, so they need no inbound port and work behind NAT;
+agents (**callers**) send `rex <node>/<target> <cmd>` to the hub, which relays it and returns the output and exit code.
+
+```sh
+# on the hub (any reachable machine)
+rex serve -listen :8443 -addr hub.example.com:8443   # keep it running (systemd, tmux, ...)
+rex hub invite alice                   # prints `rex join rex1:...`, single use, valid 15 min
+rex hub token claude 'alice/*'         # prints REX_HUB=rex1:... for the agent
+
+# on alice's machine (where the panes are)
+rex join rex1:...                      # enroll, start the node loop
+rex add --share prod ssh admin@prod    # or `rex share prod` for an existing target
+rex attach prod                        # log in by hand, as usual
+
+# the agent, anywhere
+export REX_HUB=rex1:...
+rex ls                                 # local targets, then alice/prod  online
+rex alice/prod 'uptime'                # same output and exit codes as a local call
+rex -t 30 alice/prod 'journalctl -n 50'
+```
+
+Captured from a real run on Linux, with the hub, the node and the agent on one machine (so `rex ls` also lists the
+local `box`); credentials are shortened to `rex1:…`:
+
+```console
+$ rex hub invite alice
+one-time invite for node "alice", valid 15 minutes; on that machine run:
+rex join rex1:…
+
+$ rex join rex1:…                       # on alice's machine
+joined 127.0.0.1:8443 as node "alice"
+node loop running (logs: tmux -L rex attach -t rex-node); share targets with: rex share <target>
+
+$ rex add --share box bash
+started box; log in with: rex attach box
+
+$ rex hub token claude 'alice/*'        # on the hub
+caller "claude" may run in alice/*; give it:
+REX_HUB=rex1:…
+
+$ rex ls                                # the agent, with REX_HUB set
+box	bash	shared
+alice/box  online
+
+$ rex alice/box 'cd /etc && pwd'
+/etc
+$ rex alice/box 'ls nope'
+ls: cannot access 'nope': No such file or directory
+[exit 2]
+
+$ rex alice/db uptime
+rex: node "alice" shares no target "db"
+[exit 255]
+
+$ rex -t 2 alice/box 'echo started; sleep 60'
+started
+
+
+rex: timed out after 2s, sent C-c
+[exit 124]
+```
+
+Everything a local call does carries over: shell state persists between calls, calls to one target queue,
+`-t` times out with C-c on the remote pane (124), and C-c on the caller sends C-c to the pane (130; a second C-c gives up at once).
+
+### How it is secured
+
+- **Pinned hub.** The hub runs its own CA. Every invite and caller credential carries the CA's SHA-256 and rex checks it
+  on each connection, so a self-signed hub is safe and a man in the middle is refused. No public certificate needed.
+- **Enrolled nodes.** `rex join` creates the node's key locally; only the public key goes to the hub, which signs a client
+  certificate for that node name. Nodes then talk to the hub over mutual TLS. Invites are single use and expire.
+  `rex hub revoke alice` cuts a node off at once (its loop exits).
+- **Nodes choose what they expose.** Nothing is reachable until `rex share <target>` (or `rex add --share`). The node
+  re-checks on every command, so a hub cannot reach an unshared pane. The flag is a tmux window option: it dies with the pane.
+- **Scoped callers.** Each caller token allows `<node>/<target>` globs (`'alice/*'`, `'*/staging-*'`); at most 16 commands
+  in flight per token. `rex hub revoke claude` disables it. The hub stores only token hashes.
+- **Signed requests (optional, recommended).** A caller runs `rex keygen` once and gives the printed public key to node
+  owners, who run `rex trust claude rex-ed25519:... 'prod*'`. From then on that node only runs commands signed by a trusted
+  key, for the targets that key is trusted for, within 60 s and never twice, and it runs what the caller signed, not
+  what the hub relayed. A compromised hub can then drop requests but not forge or alter one. `rex untrust` removes a key;
+  with no trusted keys left, a node runs whatever the hub authorizes (it says so at startup).
+- **Audit trails.** The hub logs joins, runs, denials and exit codes to `audit.log` in its data dir; each node logs what
+  it ran and on whose behalf to `audit.log` in its node dir. The hub never stores command output.
+
+### Where things live
+
+| What | Where |
+|---|---|
+| hub state, CA, audit log | `-data` dir, default `$REX_HUB_DATA` or `~/.local/share/rex/hub` |
+| node key, certificate, trusted keys, audit log | `$REX_NODE_DIR`, default `~/.config/rex/node` |
+| node loop | tmux session `rex-node` on the rex server (`tmux -L rex attach -t rex-node`); `rex node` runs it in the foreground |
+| caller signing key | `$REX_KEY`, default `~/.config/rex/caller.key` |
+| caller credential | `$REX_HUB` |
+
+`rex hub ...` edits the hub's state directly, so run it on the hub machine as the hub's user; the running hub picks
+changes up on the next request.
+
 ## Usage
 
 ```
-rex add <target> [command...]     start a pane in the current dir running <command>
+rex add [--share] <target> [command...]
+                                  start a pane in the current dir running <command>
                                   (e.g. ssh host; default: a local $SHELL)
 rex attach [target]               attach to the panes (log in, watch agents)
-rex ls                            list targets
+rex ls                            list targets (and remote ones when REX_HUB is set)
 rex rm <target>                   kill a target's pane
 rex [-t secs] <target> <cmd...>   run cmd in target, print output, exit with its code
                                   (default timeout 300s; on timeout sends C-c, exits 124)
 rex version                       print the version
+
+remote, through a hub:
+rex [-t secs] <node>/<target> <cmd...>
+                                  run cmd in a target shared by a node (needs REX_HUB)
+rex keygen                        create (once) and print your request-signing key
+rex join <invite>                 enroll this machine as a node, start its loop
+rex node                          run the node loop in the foreground
+rex share <target>                let the hub reach a target; rex unshare <target> stops
+rex trust [<name> <key> [glob...]]
+                                  only run requests signed by trusted keys; no args: list
+rex untrust <name>                remove a trusted key
+
+hub:
+rex serve [-listen :8443] [-addr host:port] [-data dir]
+rex hub [-data dir] invite <node>             one-time join code (15 min)
+rex hub [-data dir] token <name> <glob...>    caller credential, e.g. 'alice/*'
+rex hub [-data dir] revoke <node|token>
+rex hub [-data dir] ls
 ```
 
-Target names match `[A-Za-z0-9_-]+`; `add`, `attach`, `ls`, `rm`, `help` and `version` are reserved.
+Target and node names match `[A-Za-z0-9_-]+`; `add`, `attach`, `ls`, `rm`, `help`, `version`, `serve`, `hub`,
+`join`, `node`, `share`, `unshare`, `trust`, `untrust` and `keygen` are reserved.
 
 ## Exit codes
 
@@ -135,7 +256,9 @@ Target names match `[A-Za-z0-9_-]+`; `add`, `attach`, `ls`, `rm`, `help` and `ve
 | the command's own | the command ran to the end |
 | `124` | timeout: rex sent C-c, printed the partial output |
 | `130` | rex was interrupted (SIGINT/SIGTERM): it sent C-c too |
-| `255` | no such target, or its pane is gone (connection closed) |
+| `255` | no such target, or its pane is gone (connection closed); remotely also: no such node, or target not shared |
+| `69` | remote: hub unreachable, node offline, or node stopped answering |
+| `77` | remote: token refused, target outside the token's globs, or request signature refused by the node |
 | `1`, `2` | rex itself failed, or bad usage |
 
 ## How it works
@@ -156,6 +279,8 @@ Target names match `[A-Za-z0-9_-]+`; `add`, `attach`, `ls`, `rm`, `help` and `ve
   session's rights: that is the point, so give an agent rex only for targets you would let it use.
 - The tmux socket is your user's (`rex` in tmux's socket directory: `$TMUX_TMPDIR`, else `/tmp`, under `tmux-$UID/`,
   mode 0700), the same trust boundary as your own tmux.
+- With a hub, see [How it is secured](#how-it-is-secured): the hub can reach every shared pane unless nodes
+  require signed requests (`rex trust`), so treat the hub machine like a bastion.
 - Everything an agent runs is visible in the pane and its scrollback (`rex attach`), so a human can audit or interrupt it.
 - Commands run in your interactive shell on the remote host: shell history may record them (set `HISTFILE=/dev/null`
   in the pane if you do not want that).
@@ -169,6 +294,8 @@ Target names match `[A-Za-z0-9_-]+`; `add`, `attach`, `ls`, `rm`, `help` and `ve
 - Panes do not survive a reboot or a dropped connection; `rex add` again and log in.
 - Linux and macOS only (rex uses `flock` and `exec`). The tests run in CI on Linux only; the macOS binaries are built
   but not tested.
+- Remote calls return output when the command ends (no streaming), and `rex attach` is local only: watch a node's
+  panes on the node.
 
 ## Requirements
 
@@ -177,7 +304,8 @@ tmux on the machine that runs rex (any version from the last few years). Nothing
 ## Development
 
 ```sh
-go test ./...        # end-to-end: starts a private tmux server, a local bash stands in for ssh
+go test ./...        # end-to-end: a private tmux server, a local bash stands in for ssh,
+                     # and a hub on localhost with this machine enrolled as a node
 go vet ./... && gofmt -l .
 ```
 
@@ -196,8 +324,13 @@ git tag -a v0.2.0 -m v0.2.0 && git push origin v0.2.0
 ## Layout
 
 ```
-main.go              the whole tool
+main.go              local targets: add, attach, ls, rm, run
+hub.go               rex serve and rex hub: state, enrollment, relay, audit
+node.go              rex join, rex node, share checks, rex trust and request verification, rex keygen
+client.go            rex <node>/<target> and remote rex ls
+pki.go               CA and certificates, pinned TLS, rex1: credentials
 main_test.go         end-to-end test against a real tmux
+remote_test.go       end-to-end hub/node/caller test, signature verification test
 .goreleaser.yaml     release build: targets, ldflags, archives, checksums
 .github/workflows/   ci.yml (test, lint, snapshot build), release.yml (on v* tags)
 docs/logo.svg        the animated logo

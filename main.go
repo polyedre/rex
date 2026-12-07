@@ -24,18 +24,45 @@ import (
 const session = "rex"
 
 const usage = `usage:
-  rex add <target> [command...]     start a pane in the current dir running <command>
+  rex add [--share] <target> [command...]
+                                    start a pane in the current dir running <command>
                                     (e.g. ssh host; default: a local $SHELL)
   rex attach [target]               attach to the panes (log in, watch agents)
-  rex ls                            list targets
+  rex ls                            list targets (and remote ones when REX_HUB is set)
   rex rm <target>                   kill a target's pane
   rex [-t secs] <target> <cmd...>   run cmd in target, print output, exit with its code
                                     (default timeout 300s; on timeout sends C-c, exits 124)
   rex version                       print the version
+
+remote, through a hub:
+  rex [-t secs] <node>/<target> <cmd...>
+                                    run cmd in a target shared by a node (needs REX_HUB)
+  rex keygen                        create (once) and print your request-signing key
+  rex join <invite>                 enroll this machine as a node, start its loop
+  rex node                          run the node loop in the foreground
+  rex share <target>                let the hub reach a target; rex unshare <target> stops
+  rex trust [<name> <key> [glob...]]
+                                    only run requests signed by trusted keys; no args: list
+  rex untrust <name>                remove a trusted key
+
+hub:
+  rex serve [-listen :8443] [-addr host:port] [-data dir]
+  rex hub [-data dir] invite <node>             one-time join code (15 min)
+  rex hub [-data dir] token <name> <glob...>    caller credential, e.g. 'alice/*'
+  rex hub [-data dir] revoke <node|token>
+  rex hub [-data dir] ls
 `
 
 // version is set at release time with -ldflags "-X main.version=v1.2.3".
 var version = ""
+
+var reserved = map[string]bool{}
+
+func init() {
+	for _, n := range strings.Fields("add attach ls rm help version serve hub join node share unshare trust untrust keygen") {
+		reserved[n] = true
+	}
+}
 
 var (
 	sock   = envOr("REX_SOCKET", "rex") // dedicated tmux server: `tmux -L rex`
@@ -62,15 +89,50 @@ func main() {
 	case "-v", "--version", "version":
 		fmt.Println(buildVersion())
 	case "add":
+		share := len(a) >= 2 && a[1] == "--share"
+		if share {
+			a = a[1:]
+		}
 		if len(a) < 2 {
-			fail(2, "usage: rex add <target> [command...]")
+			fail(2, "usage: rex add [--share] <target> [command...]")
 		}
 		add(a[1], a[2:])
+		if share {
+			setShare(a[1], true)
+		}
 	case "attach":
 		attach(a[1:])
 	case "ls":
-		out, _ := tmux("list-windows", "-t", "="+session, "-F", "#{window_name}\t#{pane_start_command}")
+		out, _ := tmux("list-windows", "-t", "="+session, "-F", "#{window_name}\t#{pane_start_command}#{?@rex-share,\tshared,}")
 		fmt.Print(out)
+		if os.Getenv("REX_HUB") != "" {
+			os.Exit(remoteLs())
+		}
+	case "share", "unshare":
+		if len(a) != 2 {
+			fail(2, "usage: rex %s <target>", a[0])
+		}
+		setShare(a[1], a[0] == "share")
+	case "keygen":
+		keygen()
+	case "join":
+		if len(a) != 2 {
+			fail(2, "usage: rex join <invite>")
+		}
+		join(a[1])
+	case "node":
+		runNode()
+	case "trust":
+		trust(a[1:])
+	case "untrust":
+		if len(a) != 2 {
+			fail(2, "usage: rex untrust <name>")
+		}
+		untrust(a[1])
+	case "serve":
+		serve(a[1:])
+	case "hub":
+		hubAdmin(a[1:])
 	case "rm":
 		if len(a) != 2 {
 			fail(2, "usage: rex rm <target>")
@@ -82,13 +144,15 @@ func main() {
 		if len(a) < 2 {
 			fail(2, "usage: rex <target> <command...>")
 		}
+		if strings.Contains(a[0], "/") {
+			os.Exit(remote(a[0], strings.Join(a[1:], " "), timeout))
+		}
 		os.Exit(run(a[0], strings.Join(a[1:], " "), timeout))
 	}
 }
 
 func add(name string, cmd []string) {
-	switch name {
-	case "add", "attach", "ls", "rm", "help", "version":
+	if reserved[name] {
 		fail(2, "%q is a reserved name", name)
 	}
 	if !nameRe.MatchString(name) {
@@ -223,6 +287,30 @@ func buildVersion() string {
 		return bi.Main.Version
 	}
 	return "dev"
+}
+
+// setShare marks a target as reachable through the hub (a tmux window option,
+// so it lives and dies with the pane).
+func setShare(name string, on bool) {
+	args := []string{"set-option", "-w", "-t", target(name), "@rex-share", "1"}
+	if !on {
+		args = []string{"set-option", "-w", "-u", "-t", target(name), "@rex-share"}
+	}
+	if _, err := tmux(args...); err != nil {
+		fail(1, "no target %q (see rex ls)", name)
+	}
+}
+
+// sharedTargets lists the targets a node exposes to the hub.
+func sharedTargets() []string {
+	out, _ := tmux("list-windows", "-t", "="+session, "-F", "#{window_name}\t#{@rex-share}")
+	var l []string
+	for _, line := range strings.Split(out, "\n") {
+		if n, v, _ := strings.Cut(line, "\t"); v != "" {
+			l = append(l, n)
+		}
+	}
+	return l
 }
 
 func target(name string) string { return "=" + session + ":=" + name }

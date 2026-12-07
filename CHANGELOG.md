@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Remote sessions through a hub: `rex <node>/<target> <cmd>` runs a command in a pane on another machine, with the
+  same output, exit codes, timeout and C-c behaviour as a local call. Exit codes 69 (hub or node unavailable) and
+  77 (refused) are new.
+- `rex serve` runs the hub (its own CA, pinned by every credential); `rex hub invite | token | revoke | ls` manage it.
+- `rex join <invite>` enrolls a machine as a node over mutual TLS (its key never leaves it) and starts the node loop;
+  `rex node` runs it in the foreground. Nodes dial out, so they need no inbound port.
+- Nodes expose only targets marked with `rex share` or `rex add --share`; caller tokens are scoped by
+  `<node>/<target>` globs.
+- Optional signed requests: `rex keygen` for callers, `rex trust` / `rex untrust` on nodes. A node that trusts keys
+  only runs commands signed by them, so a compromised hub cannot forge one.
+- Audit logs on the hub and on each node; `rex ls` lists remote targets when `REX_HUB` is set.
+
 ## v0.1.0 — 2026-12-07
 
 First release.
