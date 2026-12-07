@@ -116,8 +116,8 @@ go test ./...        # end-to-end: starts a private tmux server, a local bash st
 go vet ./... && gofmt -l .
 ```
 
-CI (`.github/workflows/ci.yml`) runs gofmt, vet and the tests on Linux and macOS for every push and pull request,
-and checks the release build with a GoReleaser snapshot.
+CI (`.github/workflows/ci.yml`) runs gofmt, vet and the tests (with `-race`) on Linux for every push and pull request,
+and checks the release build for every target, macOS included, with a GoReleaser snapshot.
 
 ## Releasing
 
