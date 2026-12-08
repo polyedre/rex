@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 — 2026-12-08
 
 - Remote sessions through a hub: `rex <node>/<target> <cmd>` runs a command in a pane on another machine, with the
   same output, exit codes, timeout and C-c behaviour as a local call. Exit codes 69 (hub or node unavailable) and
@@ -13,6 +13,8 @@
 - Optional signed requests: `rex keygen` for callers, `rex trust` / `rex untrust` on nodes. A node that trusts keys
   only runs commands signed by them, so a compromised hub cannot forge one.
 - Audit logs on the hub and on each node; `rex ls` lists remote targets when `REX_HUB` is set.
+- Fix: with tmux 3.4 and later, `rex ls` printed `_` instead of tabs, and nodes found no shared target.
+  These tmux versions print control characters in `-F` output as `_`. rex no longer uses tabs in its tmux formats.
 
 ## v0.1.0 — 2026-12-07
 

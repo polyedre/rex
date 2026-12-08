@@ -290,6 +290,7 @@ Target and node names match `[A-Za-z0-9_-]+`; `add`, `attach`, `ls`, `rm`, `help
 - The remote shell must be POSIX-ish (bash, zsh, sh, ash) and have `base64`.
 - Output is what the terminal rendered: stdout and stderr are merged, colors stripped, trailing spaces trimmed,
   at most 50,000 lines of scrollback per call. Binary output is not supported.
+- With tmux before 3.5, tabs in the output come back as spaces.
 - Commands that read the tty directly (a `sudo` password prompt, `vim`, `less` without a pager override) hang until the timeout.
 - Panes do not survive a reboot or a dropped connection; `rex add` again and log in.
 - Linux and macOS only (rex uses `flock` and `exec`). The tests run in CI on Linux only; the macOS binaries are built

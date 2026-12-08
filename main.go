@@ -103,8 +103,13 @@ func main() {
 	case "attach":
 		attach(a[1:])
 	case "ls":
-		out, _ := tmux("list-windows", "-t", "="+session, "-F", "#{window_name}\t#{pane_start_command}#{?@rex-share,\tshared,}")
-		fmt.Print(out)
+		for _, w := range windows() {
+			fmt.Printf("%s\t%s", w.name, w.cmd)
+			if w.shared {
+				fmt.Print("\tshared")
+			}
+			fmt.Println()
+		}
 		if os.Getenv("REX_HUB") != "" {
 			os.Exit(remoteLs())
 		}
@@ -303,12 +308,36 @@ func setShare(name string, on bool) {
 
 // sharedTargets lists the targets a node exposes to the hub.
 func sharedTargets() []string {
-	out, _ := tmux("list-windows", "-t", "="+session, "-F", "#{window_name}\t#{@rex-share}")
 	var l []string
-	for _, line := range strings.Split(out, "\n") {
-		if n, v, _ := strings.Cut(line, "\t"); v != "" {
-			l = append(l, n)
+	for _, w := range windows() {
+		if w.shared {
+			l = append(l, w.name)
 		}
+	}
+	return l
+}
+
+type window struct {
+	name, cmd string
+	shared    bool
+}
+
+// windows lists the targets. Fields are separated by spaces, not tabs.
+// tmux 3.4 and later print control characters in -F output as "_".
+// Target names (nameRe) have no spaces, and the start command is last.
+func windows() []window {
+	out, _ := tmux("list-windows", "-t", "="+session, "-F", "#{window_name} #{?@rex-share,1,0} #{pane_start_command}")
+	var l []window
+	for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+		f := strings.SplitN(line, " ", 3)
+		if len(f) < 2 {
+			continue
+		}
+		w := window{name: f[0], shared: f[1] == "1"}
+		if len(f) == 3 {
+			w.cmd = f[2]
+		}
+		l = append(l, w)
 	}
 	return l
 }
