@@ -23,14 +23,35 @@ const (
 	exitNoPerm      = 77 // token or signature refused
 )
 
+// hubCred is the caller credential: $REX_HUB, else the content of the file
+// $REX_HUB_FILE names, read on each call so that whoever grants access can
+// replace or remove it while the caller runs. "" when there is none.
+func hubCred() (v, from string) {
+	if v := os.Getenv("REX_HUB"); v != "" {
+		return v, "REX_HUB"
+	}
+	f := os.Getenv("REX_HUB_FILE")
+	if f == "" {
+		return "", ""
+	}
+	b, err := os.ReadFile(f)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		fail(2, "REX_HUB_FILE: %v", err)
+	}
+	return strings.TrimPrefix(strings.TrimSpace(string(b)), "REX_HUB="), f
+}
+
 func hubClient() (cred, *http.Client) {
-	v := os.Getenv("REX_HUB")
+	v, from := hubCred()
 	if v == "" {
+		if from = os.Getenv("REX_HUB_FILE"); from != "" {
+			fail(exitNoPerm, "no caller credential in %s (access not granted, or revoked)", from)
+		}
 		fail(2, "REX_HUB is not set (get one with `rex hub token` on the hub)")
 	}
 	c, err := parseCred(v, "call")
 	if err != nil {
-		fail(2, "REX_HUB: %v", err)
+		fail(2, "%s: %v", from, err)
 	}
 	return c, &http.Client{Transport: &http.Transport{TLSClientConfig: pinnedTLS(c.FP)}}
 }

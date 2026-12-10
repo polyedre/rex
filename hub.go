@@ -59,7 +59,11 @@ type tokenRec struct {
 	Hash    string    `json:"hash"`
 	Allow   []string  `json:"allow"`
 	Created time.Time `json:"created"`
+	// Expires is zero for a token that does not expire.
+	Expires time.Time `json:"expires,omitzero"`
 }
+
+func (t tokenRec) expired() bool { return !t.Expires.IsZero() && time.Now().After(t.Expires) }
 
 func hashSecret(s string) string {
 	h := sha256.Sum256([]byte(s))
@@ -168,6 +172,8 @@ func hubDataDir(fs *flag.FlagSet) *string {
 	return fs.String("data", def, "hub state directory ($REX_HUB_DATA)")
 }
 
+const hubUsage = "usage: rex hub [-data dir] invite <node> | token [-ttl dur] <name> <glob...> | revoke <name> | ls"
+
 // hubAdmin implements `rex hub ...`: it edits the state file directly, so it
 // runs on the hub machine as the hub's user; the running server picks changes
 // up on the next request.
@@ -177,7 +183,7 @@ func hubAdmin(args []string) {
 	fs.Parse(args)
 	a := fs.Args()
 	if len(a) == 0 {
-		fail(2, "usage: rex hub [-data dir] invite <node> | token <name> <glob...> | revoke <name> | ls")
+		fail(2, hubUsage)
 	}
 	ca, _, err := loadCA(*dir)
 	if err != nil {
@@ -207,7 +213,14 @@ func hubAdmin(args []string) {
 		}
 		fmt.Fprintf(os.Stderr, "one-time invite for node %q, valid %d minutes; on that machine run:\n", a[1], int(inviteTTL.Minutes()))
 		fmt.Println("rex join " + cred{"join", addr, fp, a[1], secret}.String())
-	case a[0] == "token" && len(a) >= 3:
+	case a[0] == "token":
+		tfs := flag.NewFlagSet("token", flag.ExitOnError)
+		ttl := tfs.Duration("ttl", 0, "lifetime of the token, e.g. 12h (default: no expiry)")
+		tfs.Parse(a[1:])
+		if tfs.NArg() < 2 || *ttl < 0 {
+			fail(2, hubUsage)
+		}
+		a = append(a[:1], tfs.Args()...)
 		if !nameRe.MatchString(a[1]) {
 			fail(2, "caller name must match %s", nameRe)
 		}
@@ -226,13 +239,26 @@ func hubAdmin(args []string) {
 				return fmt.Errorf("%q is a node name; pick another", a[1])
 			}
 			addr = s.Addr
-			s.Tokens[a[1]] = tokenRec{hashSecret(secret), a[2:], time.Now()}
+			for n, t := range s.Tokens {
+				if t.expired() {
+					delete(s.Tokens, n)
+				}
+			}
+			rec := tokenRec{Hash: hashSecret(secret), Allow: a[2:], Created: time.Now()}
+			if *ttl > 0 {
+				rec.Expires = rec.Created.Add(*ttl)
+			}
+			s.Tokens[a[1]] = rec
 			return nil
 		})
 		if err != nil {
 			fail(1, "%v", err)
 		}
-		fmt.Fprintf(os.Stderr, "caller %q may run in %s; give it:\n", a[1], strings.Join(a[2:], " "))
+		until := ""
+		if *ttl > 0 {
+			until = " until " + time.Now().Add(*ttl).Format(time.DateTime)
+		}
+		fmt.Fprintf(os.Stderr, "caller %q may run in %s%s; give it:\n", a[1], strings.Join(a[2:], " "), until)
 		fmt.Println("REX_HUB=" + cred{"call", addr, fp, a[1], secret}.String())
 	case a[0] == "revoke" && len(a) == 2:
 		err = withState(*dir, true, func(s *hubState) error {
@@ -262,7 +288,15 @@ func hubAdmin(args []string) {
 				fmt.Fprintf(w, "node\t%s\tjoined %s\n", n, s.Nodes[n].Joined.Format(time.DateTime))
 			}
 			for _, n := range sortedKeys(s.Tokens) {
-				fmt.Fprintf(w, "token\t%s\t%s\n", n, strings.Join(s.Tokens[n].Allow, " "))
+				t := s.Tokens[n]
+				exp := ""
+				switch {
+				case t.expired():
+					exp = "\texpired"
+				case !t.Expires.IsZero():
+					exp = "\texpires " + t.Expires.Format(time.DateTime)
+				}
+				fmt.Fprintf(w, "token\t%s\t%s%s\n", n, strings.Join(t.Allow, " "), exp)
 			}
 			for _, inv := range s.Invites {
 				fmt.Fprintf(w, "invite\t%s\texpires %s\n", inv.Node, inv.Expires.Format(time.DateTime))
@@ -270,7 +304,7 @@ func hubAdmin(args []string) {
 			return w.Flush()
 		})
 	default:
-		fail(2, "usage: rex hub [-data dir] invite <node> | token <name> <glob...> | revoke <name> | ls")
+		fail(2, hubUsage)
 	}
 }
 
@@ -496,7 +530,7 @@ func (h *hub) callerAuth(w http.ResponseWriter, r *http.Request) (string, []stri
 		hash := hashSecret(tok)
 		withState(h.dir, false, func(s *hubState) error {
 			for n, t := range s.Tokens {
-				if subtle.ConstantTimeCompare([]byte(t.Hash), []byte(hash)) == 1 {
+				if subtle.ConstantTimeCompare([]byte(t.Hash), []byte(hash)) == 1 && !t.expired() {
 					name, allow = n, t.Allow
 				}
 			}
@@ -504,7 +538,7 @@ func (h *hub) callerAuth(w http.ResponseWriter, r *http.Request) (string, []stri
 		})
 	}
 	if name == "" {
-		httpFail(w, http.StatusUnauthorized, "invalid or revoked caller token")
+		httpFail(w, http.StatusUnauthorized, "invalid, expired or revoked caller token")
 		return "", nil, false
 	}
 	return name, allow, true

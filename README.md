@@ -125,6 +125,7 @@ agents (**callers**) send `rex <node>/<target> <cmd>` to the hub, which relays i
 rex serve -listen :8443 -addr hub.example.com:8443   # keep it running (systemd, tmux, ...)
 rex hub invite alice                   # prints `rex join rex1:...`, single use, valid 15 min
 rex hub token claude 'alice/*'         # prints REX_HUB=rex1:... for the agent
+rex hub token -ttl 8h bob 'alice/db'   # a token that stops working after 8 hours
 
 # on alice's machine (where the panes are)
 rex join rex1:...                      # enroll, start the node loop
@@ -192,7 +193,7 @@ Everything a local call does carries over: shell state persists between calls, c
 - **Nodes choose what they expose.** Nothing is reachable until `rex share <target>` (or `rex add --share`). The node
   re-checks on every command, so a hub cannot reach an unshared pane. The flag is a tmux window option: it dies with the pane.
 - **Scoped callers.** Each caller token allows `<node>/<target>` globs (`'alice/*'`, `'*/staging-*'`); at most 16 commands
-  in flight per token. `rex hub revoke claude` disables it. The hub stores only token hashes.
+  in flight per token. `rex hub revoke claude` disables it, and `-ttl` makes it expire. The hub stores only token hashes.
 - **Signed requests (optional, recommended).** A caller runs `rex keygen` once and gives the printed public key to node
   owners, who run `rex trust claude rex-ed25519:... 'prod*'`. From then on that node only runs commands signed by a trusted
   key, for the targets that key is trusted for, within 60 s and never twice, and it runs what the caller signed, not
@@ -209,7 +210,11 @@ Everything a local call does carries over: shell state persists between calls, c
 | node key, certificate, trusted keys, audit log | `$REX_NODE_DIR`, default `~/.config/rex/node` |
 | node loop | tmux session `rex-node` on the rex server (`tmux -L rex attach -t rex-node`); `rex node` runs it in the foreground |
 | caller signing key | `$REX_KEY`, default `~/.config/rex/caller.key` |
-| caller credential | `$REX_HUB` |
+| caller credential | `$REX_HUB`, else the file `$REX_HUB_FILE` names, read on each call |
+
+A program that gives access to agents on demand can keep each credential in a file and set `REX_HUB_FILE` in the
+agent's environment. rex reads the file on each call. Thus a new grant, a wider one or a revoke applies at once, and the
+secret never appears in the agent's commands. With `REX_HUB_FILE` set and no file, a call exits 77.
 
 `rex hub ...` edits the hub's state directly, so run it on the hub machine as the hub's user; the running hub picks
 changes up on the next request.
@@ -221,7 +226,7 @@ rex add [--share] <target> [command...]
                                   start a pane in the current dir running <command>
                                   (e.g. ssh host; default: a local $SHELL)
 rex attach [target]               attach to the panes (log in, watch agents)
-rex ls                            list targets (and remote ones when REX_HUB is set)
+rex ls                            list targets (and remote ones when there is a hub credential)
 rex rm <target>                   kill a target's pane
 rex [-t secs] <target> <cmd...>   run cmd in target, print output, exit with its code
                                   (default timeout 300s; on timeout sends C-c, exits 124)
@@ -229,7 +234,7 @@ rex version                       print the version
 
 remote, through a hub:
 rex [-t secs] <node>/<target> <cmd...>
-                                  run cmd in a target shared by a node (needs REX_HUB)
+                                  run cmd in a target shared by a node (needs REX_HUB or REX_HUB_FILE)
 rex keygen                        create (once) and print your request-signing key
 rex join <invite>                 enroll this machine as a node, start its loop
 rex node                          run the node loop in the foreground
@@ -241,7 +246,8 @@ rex untrust <name>                remove a trusted key
 hub:
 rex serve [-listen :8443] [-addr host:port] [-data dir]
 rex hub [-data dir] invite <node>             one-time join code (15 min)
-rex hub [-data dir] token <name> <glob...>    caller credential, e.g. 'alice/*'
+rex hub [-data dir] token [-ttl dur] <name> <glob...>
+                                              caller credential, e.g. 'alice/*'
 rex hub [-data dir] revoke <node|token>
 rex hub [-data dir] ls
 ```

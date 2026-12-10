@@ -28,7 +28,7 @@ const usage = `usage:
                                     start a pane in the current dir running <command>
                                     (e.g. ssh host; default: a local $SHELL)
   rex attach [target]               attach to the panes (log in, watch agents)
-  rex ls                            list targets (and remote ones when REX_HUB is set)
+  rex ls                            list targets (and remote ones when there is a hub credential)
   rex rm <target>                   kill a target's pane
   rex [-t secs] <target> <cmd...>   run cmd in target, print output, exit with its code
                                     (default timeout 300s; on timeout sends C-c, exits 124)
@@ -36,7 +36,7 @@ const usage = `usage:
 
 remote, through a hub:
   rex [-t secs] <node>/<target> <cmd...>
-                                    run cmd in a target shared by a node (needs REX_HUB)
+                                    run cmd in a target shared by a node (needs REX_HUB or REX_HUB_FILE)
   rex keygen                        create (once) and print your request-signing key
   rex join <invite>                 enroll this machine as a node, start its loop
   rex node                          run the node loop in the foreground
@@ -48,7 +48,8 @@ remote, through a hub:
 hub:
   rex serve [-listen :8443] [-addr host:port] [-data dir]
   rex hub [-data dir] invite <node>             one-time join code (15 min)
-  rex hub [-data dir] token <name> <glob...>    caller credential, e.g. 'alice/*'
+  rex hub [-data dir] token [-ttl dur] <name> <glob...>
+                                                caller credential, e.g. 'alice/*'
   rex hub [-data dir] revoke <node|token>
   rex hub [-data dir] ls
 `
@@ -110,7 +111,7 @@ func main() {
 			}
 			fmt.Println()
 		}
-		if os.Getenv("REX_HUB") != "" {
+		if v, _ := hubCred(); v != "" {
 			os.Exit(remoteLs())
 		}
 	case "share", "unshare":

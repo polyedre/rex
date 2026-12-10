@@ -170,6 +170,36 @@ func TestRemote(t *testing.T) {
 		}
 	}
 
+	// A credential in $REX_HUB_FILE, read on each call, and a token that expires.
+	{
+		file := filepath.Join(tmp, "cred")
+		viaFile := []string{"REX_HUB_FILE=" + file}
+		if r := rexEnv(viaFile, "alice/box", "true"); r.code != exitNoPerm || !strings.Contains(r.err, "not granted") {
+			t.Errorf("missing cred file: %d %s", r.code, r.err)
+		}
+		short := strings.TrimSpace(must(rex("hub", "token", "-ttl", "2s", "brief", "alice/*")).out)
+		if r := rex("hub", "ls"); !strings.Contains(r.out, "brief") || !strings.Contains(r.out, "expires ") {
+			t.Errorf("hub ls with ttl = %q", r.out)
+		}
+		os.WriteFile(file, []byte(short+"\n"), 0o600)
+		if r := rexEnv(viaFile, "alice/box", "echo file"); r.out != "file\n" {
+			t.Errorf("cred from file: %q %s %d", r.out, r.err, r.code)
+		}
+		if r := rexEnv(viaFile, "ls"); !strings.Contains(r.out, "alice/box  online") {
+			t.Errorf("ls with cred file = %q", r.out)
+		}
+		time.Sleep(2500 * time.Millisecond)
+		if r := rexEnv(viaFile, "alice/box", "true"); r.code != exitNoPerm || !strings.Contains(r.err, "expired") {
+			t.Errorf("expired token: %d %s", r.code, r.err)
+		}
+		if r := rex("hub", "ls"); !strings.Contains(r.out, "expired") {
+			t.Errorf("hub ls after expiry = %q", r.out)
+		}
+		if r := rex("hub", "token", "-ttl", "-1s", "neg", "alice/*"); r.code != 2 {
+			t.Errorf("negative ttl: %d", r.code)
+		}
+	}
+
 	// Cancellation: C-c on the caller reaches the pane.
 	{
 		c := exec.Command(bin, "alice/box", "sleep 30; echo nope")

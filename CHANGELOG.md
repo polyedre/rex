@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.0 — 2026-12-16
+
+- `rex hub token -ttl <duration>` makes a caller token that expires. `rex hub ls` shows when.
+- `REX_HUB_FILE` names a file that holds the caller credential, when `REX_HUB` is not set. rex reads it on each call.
+  With the variable set and no file, a call exits 77.
+
 ## v0.2.0 — 2026-12-08
 
 - Remote sessions through a hub: `rex <node>/<target> <cmd>` runs a command in a pane on another machine, with the
