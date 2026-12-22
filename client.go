@@ -26,32 +26,44 @@ const (
 // hubCred is the caller credential: $REX_HUB, else the content of the file
 // $REX_HUB_FILE names, read on each call so that whoever grants access can
 // replace or remove it while the caller runs. "" when there is none.
-func hubCred() (v, from string) {
+func hubCred() (v, from string, err error) {
 	if v := os.Getenv("REX_HUB"); v != "" {
-		return v, "REX_HUB"
+		return v, "REX_HUB", nil
 	}
 	f := os.Getenv("REX_HUB_FILE")
 	if f == "" {
-		return "", ""
+		return "", "", nil
 	}
 	b, err := os.ReadFile(f)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		fail(2, "REX_HUB_FILE: %v", err)
+		return "", f, fmt.Errorf("REX_HUB_FILE: %v", err)
 	}
-	return strings.TrimPrefix(strings.TrimSpace(string(b)), "REX_HUB="), f
+	return strings.TrimPrefix(strings.TrimSpace(string(b)), "REX_HUB="), f, nil
 }
 
-func hubClient() (cred, *http.Client) {
-	v, from := hubCred()
+// loadCred parses the caller credential. With an error, it returns the exit code too.
+func loadCred() (cred, int, error) {
+	v, from, err := hubCred()
+	if err != nil {
+		return cred{}, 2, err
+	}
 	if v == "" {
-		if from = os.Getenv("REX_HUB_FILE"); from != "" {
-			fail(exitNoPerm, "no caller credential in %s (access not granted, or revoked)", from)
+		if from != "" {
+			return cred{}, exitNoPerm, fmt.Errorf("no caller credential in %s (access not granted, or revoked)", from)
 		}
-		fail(2, "REX_HUB is not set (get one with `rex hub token` on the hub)")
+		return cred{}, 2, errors.New("REX_HUB is not set (get one with `rex hub token` on the hub)")
 	}
 	c, err := parseCred(v, "call")
 	if err != nil {
-		fail(2, "%s: %v", from, err)
+		return c, 2, fmt.Errorf("%s: %v", from, err)
+	}
+	return c, 0, nil
+}
+
+func hubClient() (cred, *http.Client) {
+	c, code, err := loadCred()
+	if err != nil {
+		fail(code, "%v", err)
 	}
 	return c, &http.Client{Transport: &http.Transport{TLSClientConfig: pinnedTLS(c.FP)}}
 }
@@ -72,6 +84,11 @@ func exitFor(err error) int {
 	return exitUnavailable
 }
 
+func sign(k ed25519.PrivateKey, payload any) *signedReq {
+	p, _ := json.Marshal(payload)
+	return &signedReq{Payload: p, Sig: ed25519.Sign(k, p), Key: k.Public().(ed25519.PublicKey)}
+}
+
 func remote(spec, cmd string, timeout time.Duration) int {
 	nodeName, tgt, _ := strings.Cut(spec, "/")
 	if !nameRe.MatchString(nodeName) || !nameRe.MatchString(tgt) {
@@ -82,8 +99,7 @@ func remote(spec, cmd string, timeout time.Duration) int {
 	// Sign when we have a key, so nodes that require signatures accept us and
 	// a compromised hub cannot forge or alter the command.
 	if k, err := loadCallerKey(); err == nil {
-		p, _ := json.Marshal(sigPayload{nodeName, tgt, cmd, req.Timeout, randHex(16), time.Now().Unix()})
-		req.Signed = &signedReq{Payload: p, Sig: ed25519.Sign(k, p), Key: k.Public().(ed25519.PublicKey)}
+		req.Signed = sign(k, sigPayload{nodeName, tgt, cmd, req.Timeout, randHex(16), time.Now().Unix()})
 	} else if os.Getenv("REX_KEY") != "" {
 		fail(1, "REX_KEY: %v", err)
 	}

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.0 — 2026-12-22
 
 - List and run are now separate. Each valid caller token lists all enrolled nodes and all shared targets.
   A glob is necessary only to run a command. Before, a token listed only the targets that its globs allow.
@@ -10,6 +10,14 @@
 - The error for a refused command tells that the token can list targets but cannot run commands in this target.
 - The hub does not list a target when its name has characters that rex does not accept.
 - The wire format and the state file are compatible with v0.3.0. Restart the hub to get the new list. Nodes need no upgrade.
+- `rex forward <node>/<host>:<port>` opens a local TCP port. Each connection goes through the hub and the node to a port
+  that the node shares. TLS stays end to end between the program and the target.
+- `rex share-port <host>:<port>` and `rex unshare-port <host>:<port>` tell which ports a node opens. `rex ls` shows them.
+- `rex hub token <name> [glob...] --port <node>/<host>:<port>` lets a token open ports. Pane globs give no port.
+- `rex trust <name> <key> [glob...] --port <host>:<port>` lets a key open ports. A trusted key without `--port` opens no port.
+- Upgrade the hub, the node and the caller to forward ports. The other commands work with v0.3.0.
+- `forward`, `share-port` and `unshare-port` are now reserved names. rex cannot run commands in a pane with one of these
+  names.
 
 ## v0.3.0 — 2026-12-16
 

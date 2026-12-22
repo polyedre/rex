@@ -14,6 +14,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -101,6 +102,7 @@ func startNodeLoop() {
 type node struct {
 	cfg     nodeCfg
 	hc      *http.Client
+	tls     *tls.Config
 	self    string
 	mu      sync.Mutex
 	running map[string]*exec.Cmd
@@ -133,7 +135,7 @@ func runNode() {
 	if err != nil {
 		fail(1, "%v", err)
 	}
-	n := &node{cfg: cfg, self: self, running: map[string]*exec.Cmd{}, cancel: map[string]bool{}, nonces: map[string]time.Time{}, audit: audit,
+	n := &node{cfg: cfg, tls: tc, self: self, running: map[string]*exec.Cmd{}, cancel: map[string]bool{}, nonces: map[string]time.Time{}, audit: audit,
 		hc: &http.Client{Transport: &http.Transport{TLSClientConfig: tc}, Timeout: pollHold + 30*time.Second}}
 	log.SetPrefix("rex node: ")
 	if t, _ := loadTrusted(); len(t) == 0 {
@@ -196,6 +198,8 @@ func (n *node) handle(m msg) {
 		n.mu.Unlock()
 	case "run":
 		go n.run(m)
+	case "open":
+		go n.open(m)
 	}
 }
 
@@ -288,7 +292,24 @@ type sigPayload struct {
 type trustEntry struct {
 	name  string
 	key   ed25519.PublicKey
-	globs []string
+	globs []string // of panes, and of ports after portPrefix
+}
+
+// portPrefix is safe for a rex that does not know it: no pane name has a ":".
+const portPrefix = "port:"
+
+func (e trustEntry) ports() []string {
+	var l []string
+	for _, g := range e.globs {
+		if p, ok := strings.CutPrefix(g, portPrefix); ok {
+			l = append(l, p)
+		}
+	}
+	return l
+}
+
+func fmtGlobs(globs []string) string {
+	return strings.ReplaceAll(" "+strings.Join(globs, " "), " "+portPrefix, " --port ")[1:]
 }
 
 func trustFile() string { return filepath.Join(nodeDir(), "trusted") }
@@ -326,10 +347,10 @@ func trustedNames(t []trustEntry) []string {
 	return l
 }
 
-func (n *node) verify(s *signedReq, trusted []trustEntry) (sigPayload, string, error) {
-	var p sigPayload
+// signer returns the trusted key that signed s.
+func signer(s *signedReq, trusted []trustEntry) (*trustEntry, error) {
 	if s == nil {
-		return p, "", errors.New("unsigned request; this node only runs commands signed by a trusted key (rex keygen, rex trust)")
+		return nil, errors.New("unsigned request; this node only accepts requests signed by a trusted key (rex keygen, rex trust)")
 	}
 	var e *trustEntry
 	for i := range trusted {
@@ -338,23 +359,25 @@ func (n *node) verify(s *signedReq, trusted []trustEntry) (sigPayload, string, e
 		}
 	}
 	if e == nil {
-		return p, "", fmt.Errorf("key %s is not trusted here", fmtPub(s.Key))
+		return nil, fmt.Errorf("key %s is not trusted here", fmtPub(s.Key))
 	}
 	if len(s.Key) != ed25519.PublicKeySize || !ed25519.Verify(s.Key, s.Payload, s.Sig) {
-		return p, "", errors.New("bad signature")
+		return nil, errors.New("bad signature")
 	}
-	if err := json.Unmarshal(s.Payload, &p); err != nil {
-		return p, "", err
+	return e, nil
+}
+
+func (n *node) checkFresh(node string, t int64) error {
+	if node != n.cfg.Name {
+		return fmt.Errorf("signed for node %q", node)
 	}
-	if p.Node != n.cfg.Name {
-		return p, "", fmt.Errorf("signed for node %q", p.Node)
+	if d := time.Since(time.Unix(t, 0)); d > sigSkew || d < -sigSkew {
+		return errors.New("signature expired (clock skew?)")
 	}
-	if d := time.Since(time.Unix(p.Time, 0)); d > sigSkew || d < -sigSkew {
-		return p, "", errors.New("signature expired (clock skew?)")
-	}
-	if !slices.ContainsFunc(e.globs, func(g string) bool { ok, _ := path.Match(g, p.Target); return ok }) {
-		return p, "", fmt.Errorf("key %q may not run in %q", e.name, p.Target)
-	}
+	return nil
+}
+
+func (n *node) useNonce(nonce string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for k, t := range n.nonces {
@@ -362,11 +385,32 @@ func (n *node) verify(s *signedReq, trusted []trustEntry) (sigPayload, string, e
 			delete(n.nonces, k)
 		}
 	}
-	if _, seen := n.nonces[p.Nonce]; seen || p.Nonce == "" {
-		return p, "", errors.New("replayed request")
+	if _, seen := n.nonces[nonce]; seen || nonce == "" {
+		return errors.New("replayed request")
 	}
-	n.nonces[p.Nonce] = time.Now()
-	return p, e.name, nil
+	n.nonces[nonce] = time.Now()
+	return nil
+}
+
+func (n *node) verify(s *signedReq, trusted []trustEntry) (sigPayload, string, error) {
+	var p sigPayload
+	e, err := signer(s, trusted)
+	if err != nil {
+		return p, "", err
+	}
+	if err := json.Unmarshal(s.Payload, &p); err != nil {
+		return p, "", err
+	}
+	if p.Target == "" {
+		return p, "", errors.New("not a signed command")
+	}
+	if err := n.checkFresh(p.Node, p.Time); err != nil {
+		return p, "", err
+	}
+	if !slices.ContainsFunc(e.globs, func(g string) bool { ok, _ := path.Match(g, p.Target); return ok }) {
+		return p, "", fmt.Errorf("key %q may not run in %q", e.name, p.Target)
+	}
+	return p, e.name, n.useNonce(p.Nonce)
 }
 
 func fmtPub(k []byte) string { return "rex-ed25519:" + base64.RawURLEncoding.EncodeToString(k) }
@@ -389,25 +433,34 @@ func trust(a []string) {
 			fmt.Println("no trusted keys: this node runs whatever the hub authorizes")
 		}
 		for _, e := range t {
-			fmt.Printf("%s\t%s\t%s\n", e.name, fmtPub(e.key), strings.Join(e.globs, " "))
+			fmt.Printf("%s\t%s\t%s\n", e.name, fmtPub(e.key), fmtGlobs(e.globs))
 		}
 		return
 	}
+	var ports []string
+	fs := flag.NewFlagSet("trust", flag.ExitOnError)
+	fs.Func("port", "`host:port` that the key can open (a glob; repeat for more)", func(s string) error {
+		g, err := parsePortGlob(s)
+		ports = append(ports, portPrefix+g)
+		return err
+	})
+	a = parseMixed(fs, a)
 	if len(a) < 2 || !nameRe.MatchString(a[0]) {
-		fail(2, "usage: rex trust <name> <rex-ed25519:key> [target-glob...]")
+		fail(2, "usage: rex trust <name> <rex-ed25519:key> [target-glob...] [--port <host>:<port>]...")
 	}
 	if _, err := parsePub(a[1]); err != nil {
 		fail(2, "%v", err)
 	}
 	globs := a[2:]
-	if len(globs) == 0 {
+	if len(globs) == 0 && len(ports) == 0 {
 		globs = []string{"*"}
 	}
 	for _, g := range globs {
-		if _, err := path.Match(g, ""); err != nil {
+		if _, err := path.Match(g, ""); err != nil || strings.HasPrefix(g, portPrefix) {
 			fail(2, "bad glob %q", g)
 		}
 	}
+	globs = append(globs, ports...)
 	untrustQuiet(a[0])
 	if err := os.MkdirAll(nodeDir(), 0o700); err != nil {
 		fail(1, "%v", err)
@@ -418,7 +471,7 @@ func trust(a []string) {
 	}
 	fmt.Fprintf(f, "%s %s %s\n", a[0], a[1], strings.Join(globs, " "))
 	f.Close()
-	fmt.Printf("trusting %s for %s; unsigned requests are now refused (takes effect immediately)\n", a[0], strings.Join(globs, " "))
+	fmt.Printf("trusting %s for %s; unsigned requests are now refused (takes effect immediately)\n", a[0], fmtGlobs(globs))
 }
 
 func untrustQuiet(name string) bool {

@@ -41,17 +41,23 @@ remote, through a hub:
   rex join <invite>                 enroll this machine as a node, start its loop
   rex node                          run the node loop in the foreground
   rex share <target>                let the hub reach a target; rex unshare <target> stops
-  rex trust [<name> <key> [glob...]]
-                                    only run requests signed by trusted keys; no args: list
+  rex share-port <host>:<port>      let the hub reach a TCP port through this node;
+                                    rex unshare-port <host>:<port> stops
+  rex forward [-listen 127.0.0.1:PORT] <node>/<host>:<port>
+                                    listen on a local address (printed; default: a free port) and
+                                    relay each connection to a port that a node shares
+  rex trust [<name> <key> [glob...] [--port <host>:<port>]...]
+                                    only accept requests signed by trusted keys; no args: list
   rex untrust <name>                remove a trusted key
 
 hub:
   rex serve [-listen :8443] [-addr host:port] [-data dir]
   rex hub [-data dir] invite <node>             one-time join code (15 min)
-  rex hub [-data dir] token [-ttl dur] <name> [glob...]
+  rex hub [-data dir] token [-ttl dur] <name> [glob...] [--port <node>/<host>:<port>]...
                                                 caller credential. It lists all shared targets.
                                                 It runs commands where a glob matches ('alice/*').
-                                                Without a glob, it is list-only.
+                                                It opens the ports that a --port glob matches.
+                                                Without a glob or a port, it is list-only.
   rex hub [-data dir] revoke <node|token>
   rex hub [-data dir] ls
 `
@@ -62,7 +68,7 @@ var version = ""
 var reserved = map[string]bool{}
 
 func init() {
-	for _, n := range strings.Fields("add attach ls rm help version serve hub join node share unshare trust untrust keygen") {
+	for _, n := range strings.Fields("add attach ls rm help version serve hub join node share unshare share-port unshare-port forward trust untrust keygen") {
 		reserved[n] = true
 	}
 }
@@ -113,7 +119,20 @@ func main() {
 			}
 			fmt.Println()
 		}
-		if v, _ := hubCred(); v != "" {
+		if os.Getenv("REX_NODE_DIR") != "" || os.Getenv("HOME") != "" {
+			ports, err := sharedPorts()
+			if err != nil {
+				fail(1, "%v", err)
+			}
+			for _, p := range ports {
+				fmt.Printf("%s\tport\tshared\n", p)
+			}
+		}
+		v, _, err := hubCred()
+		if err != nil {
+			fail(2, "%v", err)
+		}
+		if v != "" {
 			os.Exit(remoteLs())
 		}
 	case "share", "unshare":
@@ -121,6 +140,13 @@ func main() {
 			fail(2, "usage: rex %s <target>", a[0])
 		}
 		setShare(a[1], a[0] == "share")
+	case "share-port", "unshare-port":
+		if len(a) != 2 {
+			fail(2, "usage: rex %s <host>:<port>", a[0])
+		}
+		setSharePort(a[1], a[0] == "share-port")
+	case "forward":
+		forwardPort(a[1:])
 	case "keygen":
 		keygen()
 	case "join":

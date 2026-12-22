@@ -59,6 +59,7 @@ type tokenRec struct {
 	Hash string `json:"hash"`
 	// Allow is empty for a list-only token.
 	Allow   []string  `json:"allow"`
+	Ports   []string  `json:"ports,omitempty"` // globs of <node>/<host>:<port>
 	Created time.Time `json:"created"`
 	// Expires is zero for a token that does not expire.
 	Expires time.Time `json:"expires,omitzero"`
@@ -173,7 +174,7 @@ func hubDataDir(fs *flag.FlagSet) *string {
 	return fs.String("data", def, "hub state directory ($REX_HUB_DATA)")
 }
 
-const hubUsage = "usage: rex hub [-data dir] invite <node> | token [-ttl dur] <name> [glob...] | revoke <name> | ls"
+const hubUsage = "usage: rex hub [-data dir] invite <node> | token [-ttl dur] <name> [glob...] [--port <node>/<host>:<port>]... | revoke <name> | ls"
 
 // hubAdmin implements `rex hub ...`: it edits the state file directly, so it
 // runs on the hub machine as the hub's user; the running server picks changes
@@ -217,11 +218,17 @@ func hubAdmin(args []string) {
 	case a[0] == "token":
 		tfs := flag.NewFlagSet("token", flag.ExitOnError)
 		ttl := tfs.Duration("ttl", 0, "lifetime of the token, e.g. 12h (default: no expiry)")
-		tfs.Parse(a[1:])
-		if tfs.NArg() < 1 || *ttl < 0 {
+		var ports []string
+		tfs.Func("port", "`node/host:port` that the token can open with rex forward (a glob; repeat for more)", func(s string) error {
+			g, err := parseNodePortGlob(s)
+			ports = append(ports, g)
+			return err
+		})
+		pos := parseMixed(tfs, a[1:])
+		if len(pos) == 0 || *ttl < 0 {
 			fail(2, hubUsage)
 		}
-		a = append(a[:1], tfs.Args()...)
+		a = append(a[:1], pos...)
 		if !nameRe.MatchString(a[1]) {
 			fail(2, "caller name must match %s", nameRe)
 		}
@@ -245,7 +252,7 @@ func hubAdmin(args []string) {
 					delete(s.Tokens, n)
 				}
 			}
-			rec := tokenRec{Hash: hashSecret(secret), Allow: a[2:], Created: time.Now()}
+			rec := tokenRec{Hash: hashSecret(secret), Allow: a[2:], Ports: ports, Created: time.Now()}
 			if *ttl > 0 {
 				rec.Expires = rec.Created.Add(*ttl)
 			}
@@ -259,11 +266,17 @@ func hubAdmin(args []string) {
 		if *ttl > 0 {
 			until = " until " + time.Now().Add(*ttl).Format(time.DateTime)
 		}
-		may := "list targets and run commands in " + strings.Join(a[2:], " ")
-		if len(a) == 2 {
-			may = "only list targets"
+		var may []string
+		if len(a) > 2 {
+			may = append(may, "list targets and run commands in "+strings.Join(a[2:], " "))
 		}
-		fmt.Fprintf(os.Stderr, "caller %q may %s%s; give it:\n", a[1], may, until)
+		if len(ports) > 0 {
+			may = append(may, "forward to "+strings.Join(ports, " "))
+		}
+		if len(may) == 0 {
+			may = []string{"only list targets"}
+		}
+		fmt.Fprintf(os.Stderr, "caller %q may %s%s; give it:\n", a[1], strings.Join(may, " and "), until)
 		fmt.Println("REX_HUB=" + cred{"call", addr, fp, a[1], secret}.String())
 	case a[0] == "revoke" && len(a) == 2:
 		err = withState(*dir, true, func(s *hubState) error {
@@ -304,6 +317,13 @@ func hubAdmin(args []string) {
 				case !t.Expires.IsZero():
 					exp = "\texpires " + t.Expires.Format(time.DateTime)
 				}
+				grants := slices.Clone(t.Allow)
+				for _, p := range t.Ports {
+					grants = append(grants, "--port "+p)
+				}
+				if len(grants) > 0 {
+					allow = strings.Join(grants, " ")
+				}
 				fmt.Fprintf(w, "token\t%s\t%s%s\n", n, allow, exp)
 			}
 			for _, inv := range s.Invites {
@@ -327,9 +347,9 @@ func sortedKeys[V any](m map[string]V) []string {
 
 // Wire types shared by hub, node and caller.
 
-// msg is what the hub hands a node: a command to run, or a cancel.
+// msg is what the hub hands a node: a command to run, a cancel, or a port to open.
 type msg struct {
-	Type    string     `json:"type"` // "run" | "cancel"
+	Type    string     `json:"type"` // "run" | "cancel" | "open"
 	ID      string     `json:"id"`
 	Caller  string     `json:"caller,omitempty"`
 	Target  string     `json:"target,omitempty"`
@@ -381,9 +401,12 @@ type hub struct {
 	nodes    map[string]*nodeConn
 	jobs     map[string]*job
 	inflight map[string]int
-	audit    *os.File
-	ca       *x509.Certificate
-	caKey    *ecdsa.PrivateKey
+	forwards map[string]*forward
+	// forwarding counts the forwards of each caller.
+	forwarding map[string]int
+	audit      *os.File
+	ca         *x509.Certificate
+	caKey      *ecdsa.PrivateKey
 }
 
 func serve(args []string) {
@@ -422,7 +445,8 @@ func serve(args []string) {
 	if err != nil {
 		fail(1, "%v", err)
 	}
-	h := &hub{dir: *dir, nodes: map[string]*nodeConn{}, jobs: map[string]*job{}, inflight: map[string]int{}, audit: audit}
+	h := &hub{dir: *dir, nodes: map[string]*nodeConn{}, jobs: map[string]*job{}, inflight: map[string]int{},
+		forwards: map[string]*forward{}, forwarding: map[string]int{}, audit: audit}
 	h.caKey, h.ca = caKey, ca
 
 	mux := http.NewServeMux()
@@ -430,7 +454,9 @@ func serve(args []string) {
 	mux.HandleFunc("POST /v1/node/announce", h.announce)
 	mux.HandleFunc("POST /v1/node/poll", h.poll)
 	mux.HandleFunc("POST /v1/node/result", h.result)
+	mux.HandleFunc("POST /v1/node/forward", h.nodeForward)
 	mux.HandleFunc("POST /v1/run", h.run)
+	mux.HandleFunc("POST /v1/forward", h.forward)
 	mux.HandleFunc("POST /v1/cancel", h.cancel)
 	mux.HandleFunc("POST /v1/targets", h.targets)
 	srv := &http.Server{
@@ -535,15 +561,20 @@ func (h *hub) nodeAuth(w http.ResponseWriter, r *http.Request) (string, bool) {
 
 // callerAuth returns the caller name and allowed globs for a bearer token.
 func (h *hub) callerAuth(w http.ResponseWriter, r *http.Request) (string, []string, bool) {
-	tok, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	name, tok, ok := h.tokenAuth(w, r)
+	return name, tok.Allow, ok
+}
+
+func (h *hub) tokenAuth(w http.ResponseWriter, r *http.Request) (string, tokenRec, bool) {
+	secret, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	var name string
-	var allow []string
+	var tok tokenRec
 	if found {
-		hash := hashSecret(tok)
+		hash := hashSecret(secret)
 		withState(h.dir, false, func(s *hubState) error {
 			for n, t := range s.Tokens {
 				if subtle.ConstantTimeCompare([]byte(t.Hash), []byte(hash)) == 1 && !t.expired() {
-					name, allow = n, t.Allow
+					name, tok = n, t
 				}
 			}
 			return nil
@@ -551,9 +582,9 @@ func (h *hub) callerAuth(w http.ResponseWriter, r *http.Request) (string, []stri
 	}
 	if name == "" {
 		httpFail(w, http.StatusUnauthorized, "invalid, expired or revoked caller token")
-		return "", nil, false
+		return "", tokenRec{}, false
 	}
-	return name, allow, true
+	return name, tok, true
 }
 
 func allowed(globs []string, nodeTarget string) bool {
@@ -619,7 +650,9 @@ func (h *hub) poll(w http.ResponseWriter, r *http.Request) {
 	// Drop work nobody waits for any more (caller gone, node was down), so a
 	// returning node never runs a stale command.
 	h.mu.Lock()
-	batch = slices.DeleteFunc(batch, func(m msg) bool { return m.Type == "run" && h.jobs[m.ID] == nil })
+	batch = slices.DeleteFunc(batch, func(m msg) bool {
+		return m.Type == "run" && h.jobs[m.ID] == nil || m.Type == "open" && h.forwards[m.ID] == nil
+	})
 	h.mu.Unlock()
 	if err := json.NewEncoder(w).Encode(batch); err != nil {
 		for _, m := range batch { // the node went away mid-answer: keep the work for its next poll
