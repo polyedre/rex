@@ -120,10 +120,23 @@ func remoteLs() int {
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	for _, t := range l {
 		state := "online"
-		if !t.Online {
+		switch {
+		case t.Online:
+		case t.Seen.IsZero():
+			state = "offline, last seen unknown"
+		default:
 			state = "offline, last seen " + t.Seen.Local().Format(time.DateTime)
 		}
-		fmt.Fprintf(w, "%s\t%s\n", t.Name, state)
+		note := "run allowed"
+		switch {
+		case !strings.Contains(t.Name, "/") && t.Seen.IsZero():
+			note = "node, shared targets unknown"
+		case !strings.Contains(t.Name, "/"):
+			note = "node, no shared targets"
+		case t.Run != nil && !*t.Run:
+			note = "run not allowed"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\n", t.Name, state, note)
 	}
 	w.Flush()
 	return 0

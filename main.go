@@ -48,8 +48,10 @@ remote, through a hub:
 hub:
   rex serve [-listen :8443] [-addr host:port] [-data dir]
   rex hub [-data dir] invite <node>             one-time join code (15 min)
-  rex hub [-data dir] token [-ttl dur] <name> <glob...>
-                                                caller credential, e.g. 'alice/*'
+  rex hub [-data dir] token [-ttl dur] <name> [glob...]
+                                                caller credential. It lists all shared targets.
+                                                It runs commands where a glob matches ('alice/*').
+                                                Without a glob, it is list-only.
   rex hub [-data dir] revoke <node|token>
   rex hub [-data dir] ls
 `

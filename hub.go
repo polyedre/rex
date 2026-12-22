@@ -56,7 +56,8 @@ type nodeRec struct {
 }
 
 type tokenRec struct {
-	Hash    string    `json:"hash"`
+	Hash string `json:"hash"`
+	// Allow is empty for a list-only token.
 	Allow   []string  `json:"allow"`
 	Created time.Time `json:"created"`
 	// Expires is zero for a token that does not expire.
@@ -172,7 +173,7 @@ func hubDataDir(fs *flag.FlagSet) *string {
 	return fs.String("data", def, "hub state directory ($REX_HUB_DATA)")
 }
 
-const hubUsage = "usage: rex hub [-data dir] invite <node> | token [-ttl dur] <name> <glob...> | revoke <name> | ls"
+const hubUsage = "usage: rex hub [-data dir] invite <node> | token [-ttl dur] <name> [glob...] | revoke <name> | ls"
 
 // hubAdmin implements `rex hub ...`: it edits the state file directly, so it
 // runs on the hub machine as the hub's user; the running server picks changes
@@ -217,7 +218,7 @@ func hubAdmin(args []string) {
 		tfs := flag.NewFlagSet("token", flag.ExitOnError)
 		ttl := tfs.Duration("ttl", 0, "lifetime of the token, e.g. 12h (default: no expiry)")
 		tfs.Parse(a[1:])
-		if tfs.NArg() < 2 || *ttl < 0 {
+		if tfs.NArg() < 1 || *ttl < 0 {
 			fail(2, hubUsage)
 		}
 		a = append(a[:1], tfs.Args()...)
@@ -258,7 +259,11 @@ func hubAdmin(args []string) {
 		if *ttl > 0 {
 			until = " until " + time.Now().Add(*ttl).Format(time.DateTime)
 		}
-		fmt.Fprintf(os.Stderr, "caller %q may run in %s%s; give it:\n", a[1], strings.Join(a[2:], " "), until)
+		may := "list targets and run commands in " + strings.Join(a[2:], " ")
+		if len(a) == 2 {
+			may = "only list targets"
+		}
+		fmt.Fprintf(os.Stderr, "caller %q may %s%s; give it:\n", a[1], may, until)
 		fmt.Println("REX_HUB=" + cred{"call", addr, fp, a[1], secret}.String())
 	case a[0] == "revoke" && len(a) == 2:
 		err = withState(*dir, true, func(s *hubState) error {
@@ -289,14 +294,17 @@ func hubAdmin(args []string) {
 			}
 			for _, n := range sortedKeys(s.Tokens) {
 				t := s.Tokens[n]
-				exp := ""
+				allow, exp := strings.Join(t.Allow, " "), ""
+				if allow == "" {
+					allow = "list-only"
+				}
 				switch {
 				case t.expired():
 					exp = "\texpired"
 				case !t.Expires.IsZero():
 					exp = "\texpires " + t.Expires.Format(time.DateTime)
 				}
-				fmt.Fprintf(w, "token\t%s\t%s%s\n", n, strings.Join(t.Allow, " "), exp)
+				fmt.Fprintf(w, "token\t%s\t%s%s\n", n, allow, exp)
 			}
 			for _, inv := range s.Invites {
 				fmt.Fprintf(w, "invite\t%s\texpires %s\n", inv.Node, inv.Expires.Format(time.DateTime))
@@ -346,10 +354,14 @@ type result struct {
 	Code int    `json:"code"`
 }
 
+// remoteTarget is a shared target, or a node that has none to show.
 type remoteTarget struct {
-	Name   string    `json:"name"`
+	Name   string    `json:"name"` // "<node>/<target>", or "<node>"
 	Online bool      `json:"online"`
-	Seen   time.Time `json:"seen"`
+	Seen   time.Time `json:"seen"` // zero: not since the hub started
+	// Run tells if the caller can run commands in the target. It is nil for a
+	// node, and from a v0.3.0 hub, which lists only targets the caller can run in.
+	Run *bool `json:"run,omitempty"`
 }
 
 type nodeConn struct {
@@ -664,7 +676,7 @@ func (h *hub) run(w http.ResponseWriter, r *http.Request) {
 	}
 	if !allowed(allow, nt) {
 		h.logAudit(map[string]any{"event": "denied", "caller": caller, "target": nt, "cmd": req.Cmd})
-		httpFail(w, http.StatusForbidden, "caller %q may not run in %s", caller, nt)
+		httpFail(w, http.StatusForbidden, "caller %q can list targets, but cannot run commands in %s", caller, nt)
 		return
 	}
 	enrolled := false
@@ -775,13 +787,20 @@ func (h *hub) targets(w http.ResponseWriter, r *http.Request) {
 	for _, n := range enrolled {
 		c := h.nodes[n]
 		if c == nil {
-			continue
+			c = &nodeConn{}
 		}
 		on := time.Since(c.seen) < onlineWindow
+		found := false
 		for _, t := range c.targets {
-			if allowed(allow, n+"/"+t) {
-				l = append(l, remoteTarget{n + "/" + t, on, c.seen})
+			if !nameRe.MatchString(t) { // a bad node must not forge lines in the callers' output
+				continue
 			}
+			found = true
+			run := allowed(allow, n+"/"+t)
+			l = append(l, remoteTarget{n + "/" + t, on, c.seen, &run})
+		}
+		if !found {
+			l = append(l, remoteTarget{Name: n, Online: on, Seen: c.seen})
 		}
 	}
 	h.mu.Unlock()

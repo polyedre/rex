@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- List and run are now separate. Each valid caller token lists all enrolled nodes and all shared targets.
+  A glob is necessary only to run a command. Before, a token listed only the targets that its globs allow.
+- `rex hub token <name>` without a glob makes a list-only token. `rex hub ls` shows it as `list-only`.
+- `rex ls` shows if the token can run commands in each remote target. It also shows nodes without shared targets, and
+  nodes that did not connect since the hub started.
+- The error for a refused command tells that the token can list targets but cannot run commands in this target.
+- The hub does not list a target when its name has characters that rex does not accept.
+- The wire format and the state file are compatible with v0.3.0. Restart the hub to get the new list. Nodes need no upgrade.
+
 ## v0.3.0 — 2026-12-16
 
 - `rex hub token -ttl <duration>` makes a caller token that expires. `rex hub ls` shows when.

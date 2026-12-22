@@ -2,11 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,6 +65,24 @@ func TestRemote(t *testing.T) {
 		}
 		return r
 	}
+	// row returns the line of out that starts with the words of first, with single spaces.
+	row := func(out, first string) string {
+		for _, l := range strings.Split(out, "\n") {
+			if l = strings.Join(strings.Fields(l), " "); l == first || strings.HasPrefix(l, first+" ") {
+				return l
+			}
+		}
+		return ""
+	}
+	// call posts to the hub with the credential in env, as a caller of any version does.
+	call := func(env []string, path string, in, out any) error {
+		c, err := parseCred(strings.TrimPrefix(env[0], "REX_HUB="), "call")
+		if err != nil {
+			return err
+		}
+		hc := &http.Client{Transport: &http.Transport{TLSClientConfig: pinnedTLS(c.FP)}}
+		return postJSON(context.Background(), hc, "https://"+c.Addr+path, c.Secret, in, out)
+	}
 	// eventually retries f until it holds (the node announces every few seconds).
 	eventually := func(what string, f func() bool) {
 		t.Helper()
@@ -68,6 +91,20 @@ func TestRemote(t *testing.T) {
 				t.Fatalf("timed out waiting for %s", what)
 			}
 		}
+	}
+
+	// The hub starts on a v0.3.0 state: a node that never connects, and a token.
+	hubDir := filepath.Join(tmp, "hub")
+	if err := os.MkdirAll(hubDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hubDir, "state.json"), []byte(`{
+  "addr": "old.example.com:8443",
+  "invites": {},
+  "nodes": {"carol": {"key": "00", "joined": "2026-12-16T08:00:00Z"}},
+  "tokens": {"legacy": {"hash": "`+hashSecret("legacy-secret")+`", "allow": ["alice/*"], "created": "2026-12-16T08:00:00Z"}}
+}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	// Hub.
@@ -114,6 +151,22 @@ func TestRemote(t *testing.T) {
 	tokLine := strings.TrimSpace(must(rex("hub", "token", "claude", "alice/*", "bob/*")).out)
 	all := []string{tokLine}
 	narrow := []string{strings.TrimSpace(must(rex("hub", "token", "intern", "alice/other")).out)}
+	lister := []string{strings.TrimSpace(must(rex("hub", "token", "lister")).out)}
+	if !strings.HasPrefix(lister[0], "REX_HUB=rex1:") {
+		t.Errorf("list-only token = %q", lister[0])
+	}
+	legacyCred, err := parseCred(strings.TrimPrefix(tokLine, "REX_HUB="), "call")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyCred.Name, legacyCred.Secret = "legacy", "legacy-secret"
+	legacy := []string{"REX_HUB=" + legacyCred.String()}
+	if out := rex("hub", "ls").out; row(out, "token lister") != "token lister list-only" || row(out, "token intern") != "token intern alice/other" {
+		t.Errorf("hub ls = %q", out)
+	}
+	if r := rex("hub", "token"); r.code != 2 || !strings.Contains(r.err, "[glob...]") {
+		t.Errorf("token without a name: %d %s", r.code, r.err)
+	}
 	if r := rex("hub", "token", "x", "nodeless"); r.code != 2 {
 		t.Error("glob without / should be refused")
 	}
@@ -125,6 +178,28 @@ func TestRemote(t *testing.T) {
 	// Not shared yet: the node refuses even though the hub token allows it.
 	eventually("node online", func() bool { return rexEnv(all, "alice/box", "true").code == 255 })
 
+	// A second node that shares nothing.
+	daveSock := sockName + "-dave"
+	dave := []string{"REX_SOCKET=" + daveSock, "REX_NODE_DIR=" + filepath.Join(tmp, "dave")}
+	t.Cleanup(func() { exec.Command("tmux", "-L", daveSock, "kill-server").Run() })
+	inv = strings.TrimPrefix(strings.TrimSpace(must(rex("hub", "invite", "dave")).out), "rex join ")
+	must(rexEnv(dave, "join", inv))
+
+	// Each token sees each enrolled node, and no target that is not shared.
+	eventually("dave online", func() bool { return row(rexEnv(lister, "ls").out, "dave") == "dave online node, no shared targets" })
+	for who, env := range map[string][]string{"all": all, "narrow": narrow, "lister": lister, "legacy": legacy} {
+		out := rexEnv(env, "ls").out
+		if got := row(out, "alice"); got != "alice online node, no shared targets" {
+			t.Errorf("%s: alice = %q", who, got)
+		}
+		if got := row(out, "carol"); got != "carol offline, last seen unknown node, shared targets unknown" {
+			t.Errorf("%s: carol = %q", who, got)
+		}
+		if strings.Contains(out, "alice/box") || strings.Contains(out, "mallory") || strings.Contains(out, "0001") {
+			t.Errorf("%s: ls = %q", who, out)
+		}
+	}
+
 	must(rex("share", "box"))
 	if r := rex("ls"); !strings.Contains(r.out, "box\t") || !strings.Contains(r.out, "\tshared") {
 		t.Errorf("local ls = %q", r.out)
@@ -133,8 +208,84 @@ func TestRemote(t *testing.T) {
 	if r := rexEnv(all, "ls"); !strings.Contains(r.out, "alice/box  online") {
 		t.Errorf("remote ls = %q", r.out)
 	}
-	if r := rexEnv(narrow, "ls"); strings.Contains(r.out, "alice/box") {
-		t.Errorf("narrow token sees %q", r.out)
+	for _, c := range []struct {
+		who, note string
+		env       []string
+	}{
+		{"all", "run allowed", all},
+		{"legacy", "run allowed", legacy},
+		{"narrow", "run not allowed", narrow},
+		{"lister", "run not allowed", lister},
+	} {
+		out := rexEnv(c.env, "ls").out
+		if got := row(out, "alice/box"); got != "alice/box online "+c.note {
+			t.Errorf("%s: alice/box = %q", c.who, got)
+		}
+		if got := row(out, "alice"); got != "" {
+			t.Errorf("%s: a node with a shared target has its own line %q", c.who, got)
+		}
+	}
+	{ // A v0.3.0 client decodes the list into these fields.
+		var l []struct {
+			Name   string    `json:"name"`
+			Online bool      `json:"online"`
+			Seen   time.Time `json:"seen"`
+		}
+		if err := call(lister, "/v1/targets", struct{}{}, &l); err != nil || len(l) != 3 ||
+			l[0].Name != "alice/box" || !l[0].Online || l[0].Seen.IsZero() || l[1].Name != "carol" || l[2].Name != "dave" {
+			t.Errorf("targets for a v0.3.0 client = %+v, %v", l, err)
+		}
+	}
+
+	// A token without a matching glob is refused before the node hears of the command.
+	for who, env := range map[string][]string{"lister": lister, "narrow": narrow} {
+		for _, target := range []string{"alice/box", "dave/box", "nobody/box"} {
+			r := rexEnv(env, target, "echo forbidden")
+			if r.code != exitNoPerm || r.out != "" || !strings.Contains(r.err, "can list targets, but cannot run commands in "+target) {
+				t.Errorf("%s runs in %s: %d %q %s", who, target, r.code, r.out, r.err)
+			}
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(tmp, "node", "audit.log")); err != nil || bytes.Contains(b, []byte("forbidden")) {
+		t.Errorf("node audit after refused runs: %v\n%s", err, b)
+	}
+	if r := rexEnv(legacy, "alice/box", "echo legacy"); r.out != "legacy\n" {
+		t.Errorf("v0.3.0 token: %q %s %d", r.out, r.err, r.code)
+	}
+
+	{ // A node cannot forge lines for the other callers with bad target names.
+		exec.Command("tmux", "-L", daveSock, "kill-server").Run()
+		cert, err := tls.LoadX509KeyPair(filepath.Join(tmp, "dave", "cert.pem"), filepath.Join(tmp, "dave", "key.pem"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tc := pinnedTLS(legacyCred.FP)
+		tc.Certificates = []tls.Certificate{cert}
+		hc := &http.Client{Transport: &http.Transport{TLSClientConfig: tc}}
+		names := map[string][]string{"targets": {"db", "x\nalice/fake  online"}}
+		if err := postJSON(context.Background(), hc, "https://"+addr+"/v1/node/announce", "", names, nil); err != nil {
+			t.Fatal(err)
+		}
+		if out := rexEnv(lister, "ls").out; row(out, "dave/db") != "dave/db online run not allowed" || strings.Contains(out, "fake") {
+			t.Errorf("ls with a bad target name = %q", out)
+		}
+	}
+
+	{ // A caller cancels only its own jobs.
+		req := runReq{ID: randHex(16), Node: "alice", Target: "box", Cmd: "sleep 3; echo finished", Timeout: 20}
+		var got result
+		done := make(chan error, 1)
+		go func() { done <- call(all, "/v1/run", req, &got) }()
+		time.Sleep(time.Second)
+		for who, env := range map[string][]string{"lister": lister, "narrow": narrow, "legacy": legacy} {
+			var he *httpErr
+			if err := call(env, "/v1/cancel", map[string]string{"id": req.ID}, nil); !errors.As(err, &he) || he.status != http.StatusNotFound {
+				t.Errorf("%s cancels the job of another caller: %v", who, err)
+			}
+		}
+		if err := <-done; err != nil || got.Code != 0 || got.Out != "finished\n" {
+			t.Errorf("job after cancels by other callers: %+v, %v", got, err)
+		}
 	}
 
 	cases := []struct {
@@ -200,6 +351,24 @@ func TestRemote(t *testing.T) {
 		}
 	}
 
+	// A list-only token expires and is revoked like the others.
+	{
+		short := []string{strings.TrimSpace(must(rex("hub", "token", "-ttl", "2s", "peek")).out)}
+		if out := rex("hub", "ls").out; !strings.HasPrefix(row(out, "token peek"), "token peek list-only expires ") {
+			t.Errorf("hub ls with a list-only ttl = %q", out)
+		}
+		must(rexEnv(short, "ls"))
+		time.Sleep(2500 * time.Millisecond)
+		if r := rexEnv(short, "ls"); r.code != exitNoPerm || strings.Contains(r.out, "alice") {
+			t.Errorf("expired list-only token: %d %q", r.code, r.out)
+		}
+		gone := []string{strings.TrimSpace(must(rex("hub", "token", "gone")).out)}
+		must(rex("hub", "revoke", "gone"))
+		if r := rexEnv(gone, "ls"); r.code != exitNoPerm || strings.Contains(r.out, "alice") {
+			t.Errorf("revoked list-only token: %d %q", r.code, r.out)
+		}
+	}
+
 	// Cancellation: C-c on the caller reaches the pane.
 	{
 		c := exec.Command(bin, "alice/box", "sleep 30; echo nope")
@@ -243,6 +412,12 @@ func TestRemote(t *testing.T) {
 		t.Errorf("after untrust: %q %s", r.out, r.err)
 	}
 
+	// The hub forgets a target that is no longer shared.
+	must(rex("unshare", "box"))
+	eventually("box withdrawn", func() bool { return row(rexEnv(lister, "ls").out, "alice") == "alice online node, no shared targets" })
+	must(rex("share", "box"))
+	eventually("box back", func() bool { return row(rexEnv(lister, "ls").out, "alice/box") != "" })
+
 	// Audit trails on both sides.
 	for _, f := range []string{filepath.Join(tmp, "hub", "audit.log"), filepath.Join(tmp, "node", "audit.log")} {
 		if b, _ := os.ReadFile(f); !bytes.Contains(b, []byte("echo signed")) {
@@ -253,6 +428,9 @@ func TestRemote(t *testing.T) {
 	// Offline node: 69 once it stops announcing.
 	exec.Command("tmux", "-L", sockName, "kill-session", "-t", "=rex-node").Run()
 	eventually("node offline", func() bool { return rexEnv(all, "alice/box", "true").code == exitUnavailable })
+	if got := row(rexEnv(lister, "ls").out, "alice/box"); !strings.HasPrefix(got, "alice/box offline, last seen 20") || !strings.HasSuffix(got, " run not allowed") {
+		t.Errorf("offline target = %q", got)
+	}
 	// Restart it (as `rex node` in the background), then revoke: the node is refused and quits.
 	nodeCmd := exec.Command(bin, "node")
 	if err := nodeCmd.Start(); err != nil {
@@ -274,6 +452,31 @@ func TestRemote(t *testing.T) {
 	must(rex("hub", "revoke", "claude"))
 	if r := rexEnv(all, "ls"); r.code != exitNoPerm {
 		t.Errorf("revoked token: %d", r.code)
+	}
+
+	{ // A v0.3.0 hub lists only the targets that the caller can run in, and does not say it.
+		ca, caKey, err := loadCA(hubDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := newECKey()
+		leaf, err := issueCert(ca, caKey, &key.PublicKey, "rex hub", x509.ExtKeyUsageServerAuth, "127.0.0.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `[{"name":"alice/box","online":true,"seen":"2026-12-16T08:00:00Z"},{"name":"alice/db","online":false,"seen":"2026-12-16T08:00:00Z"}]`)
+		}))
+		old.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{leaf, ca.Raw}, PrivateKey: key}}}
+		old.StartTLS()
+		defer old.Close()
+		c := legacyCred
+		c.Addr = old.Listener.Addr().String()
+		out := must(rexEnv([]string{"REX_HUB=" + c.String()}, "ls")).out
+		if row(out, "alice/box") != "alice/box online run allowed" ||
+			!strings.HasPrefix(row(out, "alice/db"), "alice/db offline, last seen 2026-12-16 ") || !strings.HasSuffix(row(out, "alice/db"), " run allowed") {
+			t.Errorf("ls from a v0.3.0 hub = %q", out)
+		}
 	}
 
 	// Hub down: 69.

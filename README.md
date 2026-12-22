@@ -126,6 +126,7 @@ rex serve -listen :8443 -addr hub.example.com:8443   # keep it running (systemd,
 rex hub invite alice                   # prints `rex join rex1:...`, single use, valid 15 min
 rex hub token claude 'alice/*'         # prints REX_HUB=rex1:... for the agent
 rex hub token -ttl 8h bob 'alice/db'   # a token that stops working after 8 hours
+rex hub token dashboard                # no glob: a list-only token, it cannot run commands
 
 # on alice's machine (where the panes are)
 rex join rex1:...                      # enroll, start the node loop
@@ -134,7 +135,7 @@ rex attach prod                        # log in by hand, as usual
 
 # the agent, anywhere
 export REX_HUB=rex1:...
-rex ls                                 # local targets, then alice/prod  online
+rex ls                                 # local targets, then alice/prod  online  run allowed
 rex alice/prod 'uptime'                # same output and exit codes as a local call
 rex -t 30 alice/prod 'journalctl -n 50'
 ```
@@ -155,12 +156,12 @@ $ rex add --share box bash
 started box; log in with: rex attach box
 
 $ rex hub token claude 'alice/*'        # on the hub
-caller "claude" may run in alice/*; give it:
+caller "claude" may list targets and run commands in alice/*; give it:
 REX_HUB=rex1:…
 
 $ rex ls                                # the agent, with REX_HUB set
 box	bash	shared
-alice/box  online
+alice/box  online  run allowed
 
 $ rex alice/box 'cd /etc && pwd'
 /etc
@@ -183,6 +184,30 @@ rex: timed out after 2s, sent C-c
 Everything a local call does carries over: shell state persists between calls, calls to one target queue,
 `-t` times out with C-c on the remote pane (124), and C-c on the caller sends C-c to the pane (130; a second C-c gives up at once).
 
+### List and run are separate
+
+Each valid token lists all enrolled nodes and all shared targets. A token needs a matching glob only to run a command.
+This is an example of the `rex ls` output for a token with the glob `alice/box`. It does not show the local targets.
+
+```console
+alice/box  online                                  run allowed
+alice/db   online                                  run not allowed
+bob        online                                  node, no shared targets
+carol      offline, last seen unknown              node, shared targets unknown
+dave/web   offline, last seen 2026-12-22 13:57:37  run not allowed
+```
+
+- The first column is `<node>/<target>`. A node with no target to show has its own line, with only the node name.
+- The second column is the state of the node. "Last seen unknown" means that the node did not connect since the hub started.
+- The third column tells if this token can run commands in the target. A node that requires
+  [signed requests](#how-it-is-secured) can still refuse the command.
+- `rex hub token <name>` without a glob makes a list-only token. `rex hub ls` shows it as `list-only`.
+- When a token has no matching glob, the hub refuses the command and rex exits 77. The node does not get the command.
+
+A v0.3.0 `rex` works with a newer hub, and a newer `rex` works with a v0.3.0 hub. Nodes need no upgrade.
+A v0.3.0 `rex ls` does not show the third column. It shows the date `0001-01-01` when the last-seen time is unknown.
+A v0.3.0 hub lists only the targets that the token can run commands in.
+
 ### How it is secured
 
 - **Pinned hub.** The hub runs its own CA. Every invite and caller credential carries the CA's SHA-256 and rex checks it
@@ -192,7 +217,8 @@ Everything a local call does carries over: shell state persists between calls, c
   `rex hub revoke alice` cuts a node off at once (its loop exits).
 - **Nodes choose what they expose.** Nothing is reachable until `rex share <target>` (or `rex add --share`). The node
   re-checks on every command, so a hub cannot reach an unshared pane. The flag is a tmux window option: it dies with the pane.
-- **Scoped callers.** Each caller token allows `<node>/<target>` globs (`'alice/*'`, `'*/staging-*'`); at most 16 commands
+  All valid tokens can see the names of the nodes and of the shared targets. The hub does not know the other targets.
+- **Scoped callers.** Each caller token can run commands only in its `<node>/<target>` globs (`'alice/*'`, `'*/staging-*'`); at most 16 commands
   in flight per token. `rex hub revoke claude` disables it, and `-ttl` makes it expire. The hub stores only token hashes.
 - **Signed requests (optional, recommended).** A caller runs `rex keygen` once and gives the printed public key to node
   owners, who run `rex trust claude rex-ed25519:... 'prod*'`. From then on that node only runs commands signed by a trusted
@@ -246,8 +272,10 @@ rex untrust <name>                remove a trusted key
 hub:
 rex serve [-listen :8443] [-addr host:port] [-data dir]
 rex hub [-data dir] invite <node>             one-time join code (15 min)
-rex hub [-data dir] token [-ttl dur] <name> <glob...>
-                                              caller credential, e.g. 'alice/*'
+rex hub [-data dir] token [-ttl dur] <name> [glob...]
+                                              caller credential. It lists all shared targets.
+                                              It runs commands where a glob matches ('alice/*').
+                                              Without a glob, it is list-only.
 rex hub [-data dir] revoke <node|token>
 rex hub [-data dir] ls
 ```
@@ -264,7 +292,7 @@ Target and node names match `[A-Za-z0-9_-]+`; `add`, `attach`, `ls`, `rm`, `help
 | `130` | rex was interrupted (SIGINT/SIGTERM): it sent C-c too |
 | `255` | no such target, or its pane is gone (connection closed); remotely also: no such node, or target not shared |
 | `69` | remote: hub unreachable, node offline, or node stopped answering |
-| `77` | remote: token refused, target outside the token's globs, or request signature refused by the node |
+| `77` | remote: token refused, target outside the token's globs (or a list-only token), or request signature refused by the node |
 | `1`, `2` | rex itself failed, or bad usage |
 
 ## How it works
